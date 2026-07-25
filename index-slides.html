@@ -4340,14 +4340,14 @@ chargePower = 0      → stop charger
 <p class="meta"><strong>Track:</strong> Advanced</p>
 <p class="meta"><strong>Prerequisites:</strong> W03 — Contactor &amp; Precharge Circuit, C03 — Essential Parameters: First Start</p>
 <p class="meta"><strong>Audience:</strong> All levels</p>
-<p><strong>Estimated reading time:</strong> 12 minutes</p>
+<p><strong>Estimated reading time:</strong> 14 minutes</p>
 <hr>
 <h2>Overview</h2>
 <p>The ZombieVerter does <strong>not</strong> implement cell-level BMS functions. It reads pack-level data from a separate BMS via CAN and enforces current limits from that BMS. This is an intentional division of labour:</p>
 <ul>
 <li><strong>ISA shunt</strong> — pack-level monitoring (voltage, current, SoC). Feeds precharge logic and contactor control.</li>
-<li><strong>Cell BMS (SimpBMS, Orion, etc.)</strong> — cell-level monitoring, balancing, per-cell protection. Sends charge/discharge limits to VCU over CAN.</li>
-<li><strong>VCU</strong> — enforces BMS limits, manages contactors, controls inverter and charger.</li>
+<li><strong>Cell BMS (SimpBMS, Orion, etc.)</strong> — cell-level monitoring, balancing, per-cell protection. Sends a charge current limit and cell/pack telemetry to the VCU over CAN.</li>
+<li><strong>VCU</strong> — reads that data, gates AC charging accordingly, and (for some charger types only — see below) derates charge current to stay within the BMS's reported limit.</li>
 </ul>
 <hr>
 <h2>ISA IVT Shunt</h2>
@@ -4389,43 +4389,109 @@ ShuntCan  = CAN1 or CAN2 (match your wiring)
 <p>Set <code>ShuntType = SBOX</code>. The BMW Safety Box provides pack voltage monitoring and HVIL (High Voltage Interlock Loop) in one unit. Popular in BMW-based builds.</p>
 <hr>
 <h2>Cell-Level BMS Options</h2>
+<p><code>BMS_Mode</code> selects which cell-level BMS class is active:</p>
 <div class="table-wrap"><table>
-<tr><th>BMS</th><th>Notes</th></tr>
-<tr><td><strong>SimpBMS</strong></td><td>Most popular. Open-source. Designed for EV conversions. Connects to Leaf cell modules via UART (120-pin Leaf BMS connector), sends charge/discharge limits to VCU over CAN.</td></tr>
-<tr><td><strong>Orion BMS</strong></td><td>Commercial, professional-grade. Plug-and-play CAN integration with VCU. High cost but very reliable.</td></tr>
-<tr><td><strong>Nissan Leaf ZE1 BMS</strong></td><td>Salvaged from 62kWh Leaf. Native Leaf cell integration. Supported in V2.30A.</td></tr>
-<tr><td><strong>Renault Kangoo BMS</strong></td><td>36-module BMS. Added V2.20A.</td></tr>
-<tr><td><strong>BMW S-BOX</strong></td><td>Combined pack monitor + HVIL. Set <code>ShuntType = SBOX</code>.</td></tr>
-<tr><td><strong>VW E-BOX</strong></td><td>Volkswagen equivalent to S-BOX. Set <code>ShuntType = VAG</code>.</td></tr>
+<tr><th><code>BMS_Mode</code> value</th><th>BMS</th><th>Notes</th></tr>
+<tr><td>0</td><td><strong>None</strong></td><td>Default. No cell-level protection; <code>MaxChargeCurrent()</code> returns unlimited.</td></tr>
+<tr><td>1</td><td><strong>SimpBMS</strong></td><td>Most popular. Open-source. Designed for EV conversions and supports multiple OEM cell module families — notably Tesla Model S/X, BMW i3/PHEV, VW e-Golf/GTE, Mitsubishi Outlander/i-MiEV, Chevy Volt/Ampera Gen1, and Nissan Leaf, among others. The physical module interface (UART, isoSPI, etc.) and wiring depend on which module family is used; the CAN link to the VCU — the part covered below — is the same regardless of module type.</td></tr>
+<tr><td>2 / 3</td><td><strong>Daisychain BMS</strong> (single/dual)</td><td>TI daisy-chain cell monitor variants.</td></tr>
+<tr><td>4</td><td><strong>Nissan Leaf ZE1 BMS</strong></td><td>Salvaged from 62kWh Leaf. Native Leaf cell integration.</td></tr>
+<tr><td>5</td><td><strong>Renault Kangoo 33 BMS</strong></td><td>36-module BMS. Added V2.20A.</td></tr>
 </table></div>
+<p><code>ShuntType = SBOX</code> (BMW Safety Box) and <code>ShuntType = VAG</code> (VW E-BOX) provide pack-level voltage monitoring and HVIL, not cell-level BMS functions — they're configured under <code>ShuntType</code>, not <code>BMS_Mode</code>, and are listed here for reference only.</p>
 <hr>
-<h2>How BMS Limits Work</h2>
-<p>The BMS sends maximum charge and discharge current limits to the VCU via CAN. The VCU derates inverter torque commands and charge current to stay within those limits.</p>
-<pre><code class="lang-">
-BMS sends via CAN → VCU enforces:
-  Max discharge current → caps motor torque demand
-  Max charge current    → caps regen / charge current
-  BMS fault / over-volt → VCU opens contactors
-</code></pre>
-<h3>BMS Parameters</h3>
+<h2>SimpBMS: CAN Messages and Decode (source-verified)</h2>
+<p>SimpBMS transmits; ZombieVerter listens. <code>SimpBMS::SetCanInterface()</code> registers exactly four CAN IDs, and <code>SimpBMS::DecodeCAN()</code> parses them as follows:</p>
 <div class="table-wrap"><table>
-<tr><th>Parameter</th><th>What it does</th></tr>
-<tr><td><code>BMSCan</code></td><td>CAN bus the BMS is connected to</td></tr>
-<tr><td><code>BMS_Mode</code></td><td>BMS protocol (SimpBMS, Orion, ZE1, etc.)</td></tr>
-<tr><td><code>maxDischargeCurrent</code></td><td>VCU hard limit (A) — overrides BMS if lower</td></tr>
-<tr><td><code>maxChargeCurrent</code></td><td>VCU hard limit for regen and charging</td></tr>
+<tr><th>CAN ID</th><th>Content</th><th>Decode</th></tr>
+<tr><td><code>0x373</code></td><td>Min/max cell voltage, min/max temp</td><td>Bytes 0–1 = min cell (mV), 2–3 = max cell (mV), 4–5 = min temp (K), 6–7 = max temp (K, <code>−273</code> offset). <strong>This is the only message that resets the BMS timeout counter</strong> — it's the "BMS alive" heartbeat.</td></tr>
+<tr><td><code>0x351</code></td><td>Charge current limit</td><td>Bytes 2–3, 0.1 A/bit</td></tr>
+<tr><td><code>0x356</code></td><td>Pack voltage + current</td><td>Bytes 0–1 = voltage, 0.01 V/bit; bytes 2–3 = signed current, 0.1 A/bit</td></tr>
+<tr><td><code>0x355</code></td><td>State of charge</td><td>Bytes 0–1, 1%/bit</td></tr>
 </table></div>
-<div class="callout warn"><strong>⚠ Set <code>BMSCan</code> correctly.</strong> If the BMS shares a bus with the inverter, check for CAN ID conflicts between devices. The ISA shunt and cell BMS can be on the same bus — both run at 500 kbps with the ZV IVT-S flash — or on separate buses if preferred.</div>
+<p>These four IDs (<code>0x351</code>/<code>0x355</code>/<code>0x356</code>/<code>0x373</code>) are the same set used by the common Pylontech/Victron-style battery CAN protocol spoken by many open-source and commercial BMSs — not a ZombieVerter invention. That's relevant if you're troubleshooting a CAN ID clash with another device sharing the bus (e.g. a display unit also transmitting on <code>0x355</code>/<code>0x356</code>).</p>
+<div class="callout warn">⚠️ <strong>No discharge current limit exists in this message set.</strong> SimpBMS reports a charge current limit only. There is no equivalent field or parameter for BMS-driven discharge/regen limiting — discharge and regen ceilings come entirely from the fixed <code>idcmax</code>/<code>idcmin</code> throttle parameters, independent of <code>BMS_Mode</code>.</div>
+<hr>
+<h2>Charge Gating Logic (exact)</h2>
+<pre><code class="lang-cpp">
+bool SimpBMS::ChargeAllowed() {
+  if (!BMSDataValid()) return false;                                    // timeout
+  if (maxCellV &gt; Param::GetFloat(Param::BMS_VmaxLimit)) return false;   // default 4.2V
+  if (minCellV &lt; Param::GetFloat(Param::BMS_VminLimit)) return false;   // default 3.0V
+  if (maxTempC &gt; Param::GetFloat(Param::BMS_TmaxLimit)) return false;   // default 50°C
+  if (minTempC &lt; Param::GetFloat(Param::BMS_TminLimit)) return false;   // default 5°C
+  if (chargeCurrentLimit &lt; 0.5) return false;
+  return true;
+}
+
+float SimpBMS::MaxChargeCurrent() {
+  if (!ChargeAllowed()) return 0;
+  return chargeCurrentLimit;
+}
+</code></pre>
+<p><code>BMSDataValid()</code> is <code>timeoutCounter &gt;= 1</code>. The counter is set to <code>BMS_Timeout (sec) × 10</code> every time a <code>0x373</code> frame arrives, and decremented once per 100 ms tick. Default <code>BMS_Timeout</code> is 10 seconds — if SimpBMS goes quiet for that long, charging is refused outright regardless of cell state.</p>
+<div class="callout warn">🔴 <strong>Most common failure mode:</strong> a wiring or <code>BMSCan</code> bus-assignment mistake that stops <code>0x373</code> from reaching the VCU will silently block all AC charging after ~10 seconds, with no cell-fault indication — <code>ChargeAllowed()</code> fails on the timeout check before it ever looks at voltage or temperature.</div>
+<hr>
+<h2>How the Charge Limit Is Actually Used — Charger-Dependent, Not Universal</h2>
+<p>There are two distinct enforcement mechanisms in firmware, and which one applies depends on your charger hardware:</p>
+<p><strong>1. Binary AC-charge cutoff — applies to every charger type.</strong> In the main 200ms task:</p>
+<pre><code class="lang-cpp">
+if (selectedBMS-&gt;MaxChargeCurrent() == 0) {
+  RunChg = false;  // end charge
+  ChgLck = true;   // lock out until next drive cycle
+}
+</code></pre>
+<p>This checks only for exactly zero. It's a hard stop, not a proportional derate.</p>
+<p><strong>2. Proportional power/current derating — only two charger classes implement this:</strong></p>
+<div class="table-wrap"><table>
+<tr><th>Charger</th><th>Reads <code>BMS_ChargeLim</code>?</th><th>Behaviour</th></tr>
+<tr><td>Elcon</td><td>✅ Yes</td><td>Computes <code>HVpwr = MIN(Pwrspnt, BMS_ChargeLim × udc)</code> every 200ms and derives the actual current setpoint sent to the charger from it. Real, continuous derating.</td></tr>
+<tr><td>Tesla charger (OpenInverter)</td><td>✅ Yes</td><td>Same pattern, every 100ms, clamped to a 45A hardware max.</td></tr>
+<tr><td>Mitsubishi Outlander OBC</td><td>❌ No</td><td>Charge current is a fixed ramp hard-clamped at 12A, entirely independent of what SimpBMS reports.</td></tr>
+<tr><td>Nissan Leaf PDM/OBC</td><td>❌ No</td><td>Never reads the BMS charge limit.</td></tr>
+<tr><td>Ampera (Volt) charger</td><td>❌ No</td><td>Stub — <code>ControlCharge()</code> always returns <code>false</code>; not wired to BMS at all.</td></tr>
+</table></div>
+<div class="callout warn">⚠️ <strong>Builder implication:</strong> if you're running SimpBMS with an Outlander or Leaf PDM charger, the BMS charge limit only ever triggers the binary cutoff above — it will not smoothly taper charge current as cells approach full. Only Elcon and Tesla-charger integrations get true proportional derating from SimpBMS's reported limit. This is a firmware gap specific to those charger classes, not a wiring or configuration error — don't spend time troubleshooting a "why isn't my Outlander charger tapering current" symptom on an Outlander build; it isn't supposed to.</div>
+<hr>
+<h2>BMS Parameters (corrected — verified against <code>param_prj.h</code>)</h2>
+<div class="table-wrap"><table>
+<tr><th>Parameter</th><th>Type</th><th>Default</th><th>What it does</th></tr>
+<tr><td><code>BMSCan</code></td><td>saveable, id 89</td><td>CAN2</td><td>Which CAN bus the cell BMS is connected to</td></tr>
+<tr><td><code>BMS_Mode</code></td><td>saveable, id 90</td><td>0 (Off)</td><td>Selects BMS protocol — see table above</td></tr>
+<tr><td><code>BMS_Timeout</code></td><td>saveable, id 91</td><td>10 sec (range 1–120)</td><td>Seconds without a valid message before the BMS is considered offline</td></tr>
+<tr><td><code>BMS_VminLimit</code></td><td>saveable, id 92</td><td>3.0 V</td><td>Per-cell minimum voltage; charging refused below this</td></tr>
+<tr><td><code>BMS_VmaxLimit</code></td><td>saveable, id 93</td><td>4.2 V</td><td>Per-cell maximum voltage; charging refused above this</td></tr>
+<tr><td><code>BMS_TminLimit</code></td><td>saveable, id 94</td><td>5 °C</td><td>Minimum temperature; charging refused below this</td></tr>
+<tr><td><code>BMS_TmaxLimit</code></td><td>saveable, id 95</td><td>50 °C</td><td>Maximum temperature; charging refused above this</td></tr>
+<tr><td><code>BMS_ChargeLim</code></td><td>read-only value, id 2088</td><td>—</td><td>The decoded charge current limit — this is what Elcon/Tesla chargers actually read</td></tr>
+<tr><td><code>BMS_Vmin</code> / <code>BMS_Vmax</code> / <code>BMS_Tmin</code> / <code>BMS_Tmax</code></td><td>read-only values</td><td>—</td><td>Mirrors of the decoded cell data, shown in the web UI</td></tr>
+</table></div>
+<div class="callout warn">There is <strong>no</strong> <code>maxDischargeCurrent</code> or <code>maxChargeCurrent</code> parameter tied to the BMS path in current firmware. The only VCU-side hard ceilings on current are the general <code>idcmax</code>/<code>idcmin</code> throttle parameters, which apply regardless of <code>BMS_Mode</code> and are not derived from anything the BMS reports.</div>
+<div class="callout warn"><strong>Set <code>BMSCan</code> correctly.</strong> If the BMS shares a bus with the inverter, check for CAN ID conflicts between devices. The ISA shunt and cell BMS can be on the same bus — both run at 500 kbps with the ZV IVT-S flash — or on separate buses if preferred.</div>
 <hr>
 <h2>ISA vs Cell BMS — Both Needed</h2>
 <p>The ISA shunt and a cell BMS are complementary, not interchangeable:</p>
 <ul>
 <li>The <strong>ISA shunt</strong> provides UDC for precharge logic and idc for power monitoring. Without it (or <code>ShuntType = SBOX/VAG</code>), precharge sequencing cannot work.</li>
-<li>The <strong>cell BMS</strong> provides per-cell voltage monitoring, temperature, balancing, and current limits. Without it, you have no protection against individual cell over-voltage or thermal runaway.</li>
+<li>The <strong>cell BMS</strong> provides per-cell voltage monitoring, temperature, balancing, and a charge current limit. Without it, you have no protection against individual cell over-voltage or thermal runaway, and no automatic AC-charge cutoff.</li>
 </ul>
-<p>From V2.20A, it is possible to run with <code>ShuntType = None</code> and use BMS data from the inverter and BMS directly for pack-level monitoring — demonstrated in Damien's Mitsubishi L200 truck build using a Leaf ZE1 battery pack with integrated BMS.</p>
+<h3><code>ShuntType = None</code> Fallback</h3>
+<p>From V2.20A, it is possible to run with <code>ShuntType = None</code> and use SimpBMS's own pack voltage/current message (<code>0x356</code>) as the pack-level feed instead of the ISA shunt — demonstrated in Damien's Mitsubishi L200 truck build using a Leaf ZE1 battery pack with integrated BMS. In this mode:</p>
+<pre><code class="lang-cpp">
+if (Param::GetInt(Param::ShuntType) == 0) {          // No Shunt Used
+  Param::SetFloat(Param::udc2, batteryVoltage);      // from SimpBMS 0x356
+  Param::SetFloat(Param::udcsw, batteryVoltage - 30);
+  if (BMSDataValid()) {
+    Param::SetFloat(Param::idc, current);
+  } else {
+    Param::SetFloat(Param::idc, 0);
+    Param::SetFloat(Param::udcsw, 1000);              // unreachable — blocks precharge
+  }
+}
+</code></pre>
+<p><code>batteryVoltage</code> defaults to an impossibly high placeholder value internally until a real <code>0x356</code> message arrives — precharge simply cannot succeed until the BMS has reported a real pack voltage, and it re-arms to an unreachable threshold the instant the BMS timeout fires. This is a deliberate fail-safe, not a bug: it prevents precharge from proceeding on stale or default data.</p>
 <hr>
-<p class="source">Source: openinverter.org/wiki · Damien Maguire @Evbmw · ZombieVerter firmware source</p>
+<p class="source">Source: openinverter.org/wiki · Damien Maguire @Evbmw · ZombieVerter firmware source (<code>damienmaguire/Stm32-vcu</code>: <code>src/simpbms.cpp</code>, <code>include/simpbms.h</code>, <code>include/bms.h</code>, <code>src/stm32_vcu.cpp</code>, <code>include/param_prj.h</code>, <code>src/ElconCharger.cpp</code>, <code>src/teslaCharger.cpp</code>, <code>src/outlanderCharger.cpp</code>, <code>src/NissanPDM.cpp</code>, <code>src/amperacharger.cpp</code>)</p>
 <p class="source">Last verified against firmware: V2.40A</p>
   </div>
   <div style="margin-top:28px;padding-top:16px;border-top:1px solid var(--color-border-secondary);"><a href="feedback.html?module=A03&title=BMS%20Integration" style="font-family:var(--font-mono);font-size:11px;color:var(--text-dim);text-decoration:none;border:1px solid var(--color-border-secondary);padding:5px 12px;border-radius:4px;">⚑ Report an issue with this module</a></div>
